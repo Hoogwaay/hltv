@@ -1,0 +1,320 @@
+import sys
+import os
+sys.path.insert(0, os.path.dirname(__file__))
+
+import streamlit as st
+import pandas as pd
+import plotly.graph_objects as go
+from datetime import datetime
+
+import database as db
+import scraper as sc
+import stats as st_calc
+import currency as cur
+
+db.init_db()
+
+st.set_page_config(
+    page_title="HLTV CS2 Parser",
+    page_icon="🎯",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Sidebar navigation
+page = st.sidebar.selectbox(
+    "Страница",
+    ["Дашборд", "Матчи", "Детали матча"],
+    key="nav",
+)
+
+if page == "Дашборд":
+    st.title("HLTV CS2 — Анализ ставок")
+
+    scraper_state = sc.get_state()
+    status = scraper_state.get("status", "idle")
+    rate = cur.get_usd_rub_rate()
+
+    # Scraper control
+    st.subheader("Парсер")
+    col1, col2, col3 = st.columns([1, 1, 3])
+
+    with col1:
+        if status != "running":
+            if st.button("▶ Запустить", type="primary", use_container_width=True):
+                sc.start_scraper()
+                st.rerun()
+        else:
+            if st.button("⏹ Остановить", type="secondary", use_container_width=True):
+                sc.stop_scraper()
+                st.rerun()
+
+    with col2:
+        if st.button("🔄 Обновить", use_container_width=True):
+            st.rerun()
+
+    with col3:
+        status_label = {
+            "idle": "⚪ Ожидание",
+            "running": "🟢 Работает",
+            "done": "✅ Завершён",
+            "error": "🔴 Ошибка",
+        }.get(status, status)
+        st.markdown(f"**Статус:** {status_label}")
+        if status == "running":
+            pages = scraper_state.get("pages_scraped", 0)
+            found = scraper_state.get("matches_found", 0)
+            processed = scraper_state.get("matches_processed", 0)
+            saved = scraper_state.get("matches_saved", 0)
+            st.markdown(
+                f"Страниц: **{pages}** &nbsp;|&nbsp; "
+                f"Найдено: **{found}** &nbsp;|&nbsp; "
+                f"Обработано: **{processed}** &nbsp;|&nbsp; "
+                f"Сохранено: **{saved}**"
+            )
+
+    if scraper_state.get("error"):
+        st.error(f"Ошибка: {scraper_state['error']}")
+
+    if status == "running":
+        st.info("Парсер работает — обновите страницу для актуальных данных.")
+
+    st.divider()
+
+    # KPIs
+    total_matches, total_maps = db.get_db_stats()
+    overview = st_calc.compute_overview(total_matches, total_maps)
+    profit_rub = cur.usd_to_rub(overview.total_profit)
+    staked_rub = cur.usd_to_rub(overview.total_staked)
+
+    kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
+    kpi1.metric("Матчей", f"{overview.total_matches:,}")
+    kpi2.metric("Карт", f"{overview.total_maps:,}")
+    kpi3.metric("ROI", f"{overview.roi:.2f}%")
+    kpi4.metric(
+        "Прибыль",
+        f"${overview.total_profit:,.2f}",
+        help=f"≈ {cur.format_rub(profit_rub)}",
+    )
+    kpi5.metric("Win Rate", f"{overview.win_rate:.1f}%")
+
+    st.caption(f"Курс USD/RUB: {rate:.2f} (обновляется каждые 6 ч.)")
+
+    st.divider()
+
+    # Threshold table + chart
+    col_table, col_chart = st.columns([3, 2])
+
+    with col_table:
+        st.subheader("Анализ порогов раундов")
+        th_stats = st_calc.compute_threshold_stats()
+        maps_stat = st_calc.compute_maps_count_stat()
+
+        rows = []
+        for s in th_stats:
+            profit_r = cur.usd_to_rub(s.profit)
+            rows.append({
+                "Линия": f"O {s.threshold}",
+                "Коэф": f"{s.odds:.2f}",
+                "Ставок": s.total_bets,
+                "W–L": f"{s.wins}–{s.losses}",
+                "Win%": f"{s.win_rate:.1f}%",
+                "Стаки $": f"${s.total_staked:,.0f}",
+                "Прибыль $": f"${s.profit:,.2f}",
+                "Прибыль ₽": cur.format_rub(profit_r),
+                "ROI": f"{s.roi:.2f}%",
+            })
+
+        mp = maps_stat
+        mp_profit_r = cur.usd_to_rub(mp.profit)
+        rows.append({
+            "Линия": "O 2.5 Карт",
+            "Коэф": f"{mp.odds:.2f}",
+            "Ставок": mp.total_matches,
+            "W–L": f"{mp.wins}–{mp.losses}",
+            "Win%": f"{mp.win_rate:.1f}%",
+            "Стаки $": f"${mp.total_staked:,.0f}",
+            "Прибыль $": f"${mp.profit:,.2f}",
+            "Прибыль ₽": cur.format_rub(mp_profit_r),
+            "ROI": f"{mp.roi:.2f}%",
+        })
+
+        df = pd.DataFrame(rows)
+        st.dataframe(df, width='stretch', hide_index=True)
+
+    with col_chart:
+        st.subheader("ROI по линиям")
+        labels = [f"O {s.threshold}" for s in th_stats] + ["O 2.5 Карт"]
+        values = [s.roi for s in th_stats] + [maps_stat.roi]
+        colors = ["#00c853" if v >= 0 else "#f44336" for v in values]
+
+        fig = go.Figure(
+            go.Bar(
+                x=labels,
+                y=values,
+                marker_color=colors,
+                text=[f"{v:.1f}%" for v in values],
+                textposition="outside",
+            )
+        )
+        fig.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            yaxis_title="ROI %",
+            height=320,
+            margin=dict(l=10, r=10, t=10, b=10),
+        )
+        st.plotly_chart(fig, width='stretch')
+
+    st.divider()
+
+    # Events
+    st.subheader("Топ турниров")
+    event_stats = db.get_event_stats()
+    if event_stats:
+        ev_rows = []
+        for e in event_stats:
+            ev_rows.append({
+                "Турнир": e["event"],
+                "Матчей": e["total_matches"],
+                "Карт": e["total_maps"],
+                "Ср. раундов/карта": f"{e['avg_rounds']:.1f}",
+            })
+        st.dataframe(pd.DataFrame(ev_rows), width='stretch', hide_index=True)
+    else:
+        st.info("Данных пока нет. Запустите парсер.")
+
+elif page == "Матчи":
+    st.title("Матчи")
+
+    col_f1, col_f2, col_f3 = st.columns([2, 1, 1])
+    with col_f1:
+        event_filter = st.text_input("Фильтр по турниру", placeholder="Например: ESL")
+    with col_f2:
+        map_count_filter = st.selectbox("Количество карт", [0, 1, 2, 3, 5], format_func=lambda x: "Все" if x == 0 else str(x))
+    with col_f3:
+        per_page = st.selectbox("На странице", [25, 50, 100], index=1)
+
+    if "match_page" not in st.session_state:
+        st.session_state.match_page = 1
+
+    matches, total = db.get_matches_paginated(
+        st.session_state.match_page, per_page, event_filter, map_count_filter
+    )
+
+    st.caption(f"Всего матчей: {total:,}")
+
+    if matches:
+        rows = []
+        for m in matches:
+            rows.append({
+                "ID": m["id"],
+                "Турнир": m["event"],
+                "Команда 1": m["team1"],
+                "Счёт": f"{m['score1']}:{m['score2']}",
+                "Команда 2": m["team2"],
+                "Карт": m["map_count"],
+                "Дата": m["scraped_at"][:10],
+            })
+        df = pd.DataFrame(rows)
+
+        st.dataframe(df, width='stretch', hide_index=True)
+
+        st.caption("Введите ID матча ниже чтобы увидеть детали")
+        match_id_input = st.number_input("ID матча для просмотра", min_value=1, step=1, value=None)
+        if match_id_input:
+            st.session_state.selected_match_id = int(match_id_input)
+            st.session_state.nav = "Детали матча"
+            st.rerun()
+
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        pcol1, pcol2, pcol3 = st.columns([1, 2, 1])
+        with pcol1:
+            if st.button("← Назад") and st.session_state.match_page > 1:
+                st.session_state.match_page -= 1
+                st.rerun()
+        with pcol2:
+            st.markdown(
+                f"<div style='text-align:center'>Стр. {st.session_state.match_page} / {total_pages}</div>",
+                unsafe_allow_html=True,
+            )
+        with pcol3:
+            if st.button("Вперёд →") and st.session_state.match_page < total_pages:
+                st.session_state.match_page += 1
+                st.rerun()
+    else:
+        st.info("Данных пока нет. Запустите парсер на странице Дашборд.")
+
+elif page == "Детали матча":
+    st.title("Детали матча")
+
+    match_id = st.session_state.get("selected_match_id")
+    manual_id = st.number_input("Введите ID матча", min_value=1, step=1, value=match_id or 1)
+
+    if manual_id:
+        match, maps = db.get_match_with_maps(manual_id)
+        if not match:
+            st.warning("Матч не найден.")
+        else:
+            col_a, col_b, col_c = st.columns(3)
+            col_a.metric("Команда 1", match["team1"])
+            col_b.metric("Счёт", f"{match['score1']}:{match['score2']}")
+            col_c.metric("Команда 2", match["team2"])
+            st.caption(f"Турнир: **{match['event']}** &nbsp;|&nbsp; Карт: **{match['map_count']}** &nbsp;|&nbsp; "
+                       f"Победитель: **{match['winner'] or '—'}**")
+
+            st.divider()
+
+            if maps:
+                st.subheader("Результаты карт")
+                THRESHOLDS = st_calc.THRESHOLDS
+
+                map_rows = []
+                for m in maps:
+                    row = {
+                        "Карта": m["map_name"],
+                        f"{match['team1']}": m["score1"],
+                        f"{match['team2']}": m["score2"],
+                        "Раундов": m["total_rounds"],
+                    }
+                    for thr, odds in THRESHOLDS:
+                        hit = m["total_rounds"] > thr
+                        row[f"O{thr}"] = "✅" if hit else "❌"
+                    map_rows.append(row)
+
+                df_maps = pd.DataFrame(map_rows)
+                st.dataframe(df_maps, width='stretch', hide_index=True)
+
+                st.subheader("Прибыль со ставок на этот матч")
+                bet_rows = []
+                rate = cur.get_usd_rub_rate()
+                for thr, odds in THRESHOLDS:
+                    wins = sum(1 for m in maps if m["total_rounds"] > thr)
+                    losses = len(maps) - wins
+                    staked = len(maps) * st_calc.STAKE
+                    returned = wins * st_calc.STAKE * odds
+                    profit = returned - staked
+                    bet_rows.append({
+                        "Линия": f"O {thr}",
+                        "Коэф": f"{odds:.2f}",
+                        "W–L": f"{wins}–{losses}",
+                        "Стак $": f"${staked:.0f}",
+                        "Прибыль $": f"${profit:.2f}",
+                        "Прибыль ₽": cur.format_rub(cur.usd_to_rub(profit)),
+                    })
+
+                mc = match["map_count"]
+                mc_win = 1 if mc > st_calc.MAPS_COUNT_THRESHOLD else 0
+                mc_profit = (mc_win * st_calc.STAKE * st_calc.MAPS_COUNT_ODDS) - st_calc.STAKE
+                bet_rows.append({
+                    "Линия": "O 2.5 Карт",
+                    "Коэф": f"{st_calc.MAPS_COUNT_ODDS:.2f}",
+                    "W–L": f"{mc_win}–{1 - mc_win}",
+                    "Стак $": f"${st_calc.STAKE:.0f}",
+                    "Прибыль $": f"${mc_profit:.2f}",
+                    "Прибыль ₽": cur.format_rub(cur.usd_to_rub(mc_profit)),
+                })
+
+                st.dataframe(pd.DataFrame(bet_rows), width='stretch', hide_index=True)
+            else:
+                st.info("Данные по картам не найдены.")
